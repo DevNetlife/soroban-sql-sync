@@ -8,6 +8,7 @@ description = "A high-performance Soroban event indexer bridging Stellar to Post
 [dependencies]
 # Async Runtime for high-concurrency
 tokio = { version = "1.0", features = ["full"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 
 # Database logic (PostgreSQL)
 sqlx = { version = "0.9", features = ["runtime-tokio", "tls-rustls", "postgres", "macros", "chrono", "json"] }

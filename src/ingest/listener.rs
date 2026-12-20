@@ -5,6 +5,7 @@ use crate::storage::{EventRepository, SyncCheckpoint};
 use crate::types::{DecodedEvent, RawEvent};
 use anyhow::Result;
 use async_trait::async_trait;
+use futures_util::future::try_join_all;
 use sqlx::PgPool;
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -358,14 +359,12 @@ impl EventListener {
             }
         };
 
-        let mut responses = Vec::new();
-        for contract_ids in self.config.contract_ids.chunks(5) {
-            let response = source
-                .events(start.clone().into(), contract_ids, self.batch_limit)
-                .await
-                .inspect_err(|_| METRICS.rpc_error())?;
-            responses.push(response);
-        }
+        let chunk_requests = self.config.contract_ids.chunks(5).map(|contract_ids| {
+            source.events(start.clone().into(), contract_ids, self.batch_limit)
+        });
+        let responses = try_join_all(chunk_requests)
+            .await
+            .inspect_err(|_| METRICS.rpc_error())?;
 
         let latest_ledger = responses
             .iter()
@@ -858,6 +857,50 @@ mod tests {
             assert!(poll.iter().all(|start| start == &poll[0]));
             assert!(matches!(poll[0], StartPosition::Cursor(_)));
         }
+    }
+
+    #[tokio::test]
+    async fn chunk_requests_run_concurrently() {
+        struct BarrierRpc {
+            barrier: tokio::sync::Barrier,
+        }
+
+        #[async_trait]
+        impl EventSource for BarrierRpc {
+            async fn retention_window(&self) -> Result<RetentionWindow> {
+                Ok(WINDOW)
+            }
+
+            async fn events(
+                &self,
+                _start: EventStart,
+                _contract_ids: &[String],
+                _limit: usize,
+            ) -> Result<GetEventsResponse> {
+                self.barrier.wait().await;
+                Ok(GetEventsResponse {
+                    events: Vec::new(),
+                    latest_ledger: WINDOW.latest,
+                    latest_ledger_close_time: "0".to_string(),
+                    oldest_ledger: WINDOW.oldest,
+                    oldest_ledger_close_time: "0".to_string(),
+                    cursor: "1500".to_string(),
+                })
+            }
+        }
+
+        let mut config = sample_config();
+        config.contract_ids = (0..11).map(|id| format!("CCONTRACT{id}")).collect();
+        let listener = EventListener::new(config);
+        let rpc = BarrierRpc {
+            barrier: tokio::sync::Barrier::new(3),
+        };
+        let mut state = ListenerState::default();
+
+        tokio::time::timeout(Duration::from_secs(1), listener.poll_once(&rpc, &mut state))
+            .await
+            .expect("chunk requests must run concurrently")
+            .unwrap();
     }
 
     /// An RPC that always fails, like an unreachable node.
