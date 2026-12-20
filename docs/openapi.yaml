@@ -46,7 +46,10 @@ paths:
   /events/{contract_id}:
     get:
       operationId: listContractEvents
-      summary: Indexed events of one contract, oldest ledger first
+      summary: Indexed events of one contract, newest ledger first
+      description: >-
+        Returns indexed events for `contract_id` ordered by newest ledger first,
+        with ties broken by descending database `id`.
       parameters:
         - name: contract_id
           in: path

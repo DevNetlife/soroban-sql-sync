@@ -234,7 +234,7 @@ Example response:
 
 ### `GET /events/:contract_id`
 
-Returns indexed contract events from PostgreSQL.
+Returns indexed contract events from PostgreSQL, ordered by newest ledger first with ties broken by descending `id`.
 
 Query parameters:
 
