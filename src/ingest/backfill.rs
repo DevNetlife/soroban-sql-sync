@@ -280,7 +280,13 @@ pub fn ledger_closed_at(meta: &LedgerCloseMeta) -> Result<String> {
 /// run stops part way, the error names the `--from` ledger to resume at;
 /// storing is idempotent on `event_id`, so overlapping reruns are safe.
 pub async fn run(args: &[String]) -> Result<()> {
-    let (from, to) = parse_range(args)?;
+    let (from, to) = match parse_command(args)? {
+        BackfillCommand::Help => {
+            println!("{BACKFILL_USAGE}");
+            return Ok(());
+        }
+        BackfillCommand::Range { from, to } => (from, to),
+    };
     let dir = std::env::var_os("GALEXIE_DIR")
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("GALEXIE_DIR environment variable not set"))?;
@@ -427,23 +433,60 @@ fn warn_missing(first: u64, last: u64) {
     }
 }
 
-fn parse_range(args: &[String]) -> Result<(u32, u32)> {
-    let value = |name: &str| -> Result<u32> {
-        let index = args
-            .iter()
-            .position(|arg| arg == name)
-            .ok_or_else(|| anyhow!("missing {name}"))?;
-        args.get(index + 1)
-            .ok_or_else(|| anyhow!("missing value for {name}"))?
-            .parse()
-            .with_context(|| format!("{name} must be a ledger number"))
-    };
-    let from = value("--from")?;
-    let to = value("--to")?;
-    if from > to {
-        return Err(anyhow!("--from must be less than or equal to --to"));
+const BACKFILL_USAGE: &str = "Usage: soroban-sql-sync backfill --from <ledger> --to <ledger>";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackfillCommand {
+    Help,
+    Range { from: u32, to: u32 },
+}
+
+fn parse_ledger_flag(
+    name: &str,
+    slot: &mut Option<u32>,
+    iter: &mut std::slice::Iter<'_, String>,
+) -> Result<()> {
+    if slot.is_some() {
+        return Err(anyhow!("duplicate {name} flag\n{BACKFILL_USAGE}"));
     }
-    Ok((from, to))
+    let raw = iter
+        .next()
+        .ok_or_else(|| anyhow!("missing value for {name}\n{BACKFILL_USAGE}"))?;
+    let parsed = raw
+        .parse()
+        .with_context(|| format!("{name} must be a ledger number\n{BACKFILL_USAGE}"))?;
+    *slot = Some(parsed);
+    Ok(())
+}
+
+fn parse_command(args: &[String]) -> Result<BackfillCommand> {
+    let mut from = None;
+    let mut to = None;
+    let mut iter = args.iter();
+
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(BackfillCommand::Help),
+            "--from" => parse_ledger_flag("--from", &mut from, &mut iter)?,
+            "--to" => parse_ledger_flag("--to", &mut to, &mut iter)?,
+            other if other.starts_with('-') => {
+                return Err(anyhow!("unknown flag: {other}\n{BACKFILL_USAGE}"));
+            }
+            other => {
+                return Err(anyhow!("unexpected argument: {other}\n{BACKFILL_USAGE}"));
+            }
+        }
+    }
+
+    let from = from.ok_or_else(|| anyhow!("missing --from\n{BACKFILL_USAGE}"))?;
+    let to = to.ok_or_else(|| anyhow!("missing --to\n{BACKFILL_USAGE}"))?;
+    if from > to {
+        return Err(anyhow!(
+            "--from must be less than or equal to --to\n{BACKFILL_USAGE}"
+        ));
+    }
+
+    Ok(BackfillCommand::Range { from, to })
 }
 
 #[cfg(test)]
@@ -911,9 +954,66 @@ mod tests {
         assert_eq!(extracted, expected);
     }
 
+    fn args(values: &[&str]) -> Vec<String> {
+        values.iter().map(|s| (*s).to_string()).collect()
+    }
+
     #[test]
     fn parses_backfill_range() {
-        let args = vec!["--from".into(), "10".into(), "--to".into(), "12".into()];
-        assert_eq!(parse_range(&args).unwrap(), (10, 12));
+        assert_eq!(
+            parse_command(&args(&["--from", "10", "--to", "12"])).unwrap(),
+            BackfillCommand::Range { from: 10, to: 12 }
+        );
+        assert_eq!(
+            parse_command(&args(&["--to", "12", "--from", "10"])).unwrap(),
+            BackfillCommand::Range { from: 10, to: 12 }
+        );
+    }
+
+    #[test]
+    fn supports_help_flags() {
+        for flag in ["--help", "-h"] {
+            assert_eq!(
+                parse_command(&args(&[flag])).unwrap(),
+                BackfillCommand::Help
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_backfill_arguments() {
+        let cases = [
+            (vec!["--from", "1", "--to", "2", "--bogus"], "unknown flag"),
+            (
+                vec!["--from", "1", "--to", "2", "extra"],
+                "unexpected argument",
+            ),
+            (
+                vec!["--from", "1", "--from", "2", "--to", "3"],
+                "duplicate --from",
+            ),
+            (
+                vec!["--from", "1", "--to", "2", "--to", "3"],
+                "duplicate --to",
+            ),
+            (vec!["--to", "2"], "missing --from"),
+            (vec!["--from", "1"], "missing --to"),
+            (vec!["--from"], "missing value for --from"),
+            (vec!["--from", "1", "--to"], "missing value for --to"),
+            (
+                vec!["--from", "abc", "--to", "2"],
+                "--from must be a ledger number",
+            ),
+            (
+                vec!["--from", "20", "--to", "10"],
+                "--from must be less than or equal to --to",
+            ),
+        ];
+
+        for (input, expected) in cases {
+            let err = parse_command(&args(&input)).unwrap_err().to_string();
+            assert!(err.contains(expected), "{input:?}: {err}");
+            assert!(err.contains(BACKFILL_USAGE), "{input:?}: {err}");
+        }
     }
 }
